@@ -1,5 +1,5 @@
 import { firebaseConfig, AUTH_ALIAS_DOMAIN } from "./firebase-config.js";
-import { panamaDay, serviceMinutes, bookingTimes, validBookingStart, conflictsWithSlot } from "./booking-core.mjs";
+import { panamaDay, serviceMinutes, bookingTimes, validBookingStart, conflictsWithSlot, bookingIndex, filterAppointmentRows, SUPPORTED_DURATIONS } from "./booking-core.mjs?v=20270101-v44";
 
 import {
   initializeApp,
@@ -69,6 +69,11 @@ let adminRenderFrame = null;
 let barberRenderFrame = null;
 let bookingInProgress = false;
 let bookingSlotsReady = false;
+let bookingSlotsDay = "";
+let bookingSlotsUnsub = null;
+let bookingSlotsGeneration = 0;
+let adminFeedStatus = new Map();
+let adminActiveView = "dashboard";
 
 const usdFormatter = new Intl.NumberFormat("es-PA", { style:"currency", currency:"USD" });
 
@@ -91,7 +96,7 @@ function todayIso(v) {
 }
 
 function fmtDateTime(v) {
-  return jsDate(v).toLocaleString("es-PA", { day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" });
+  return jsDate(v).toLocaleString("es-PA", { timeZone:"America/Panama", day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" });
 }
 
 function fmtDateOnly(day) {
@@ -205,11 +210,29 @@ function bind(id, eventName, handler) {
   el.addEventListener(eventName, handler);
 }
 
+// Keep a single in-flight submission per form, including keyboard submits.
+function lockedForm(handler) {
+  let running=false;
+  return async e=>{
+    e.preventDefault();
+    if(running) return;
+    running=true;
+    const button=e.target.querySelector('button[type="submit"]');
+    if(button) button.disabled=true;
+    try { await handler(e); } finally { running=false; if(button) button.disabled=false; }
+  };
+}
+
 function cleanupListeners() {
   if (adminRenderFrame !== null) cancelAnimationFrame(adminRenderFrame);
   if (barberRenderFrame !== null) cancelAnimationFrame(barberRenderFrame);
   adminRenderFrame = barberRenderFrame = null;
   bookingSlotsReady = false;
+  bookingSlotsDay = "";
+  bookingSlotsGeneration++;
+  bookingSlotsUnsub?.();
+  bookingSlotsUnsub = null;
+  adminFeedStatus.clear();
   for (const key of Object.keys(state)) state[key] = [];
   for (const unsub of unsubscribers) {
     try { unsub(); } catch {}
@@ -295,15 +318,23 @@ function wireStaticUI() {
 
   bind("adminMenuBtn", "click", () => $("adminSidebar").classList.toggle("open"));
   bind("appointmentFilter", "change", renderAppointments);
+  bind("appointmentDateFilter", "change", renderAppointments);
+  bind("appointmentSearch", "input", renderAppointments);
+  bind("appointmentClearFilters", "click", () => {
+    $("appointmentFilter").value="all"; $("appointmentDateFilter").value=""; $("appointmentSearch").value=""; renderAppointments();
+  });
+  bind("attentionCash", "click", () => switchAdminView("sales"));
+  bind("attentionAssignments", "click", () => { $("appointmentFilter").value="unassigned"; $("appointmentDateFilter").value=""; $("appointmentSearch").value=""; switchAdminView("appointments"); });
+  bind("attentionNext", "click", () => { $("appointmentFilter").value="all"; $("appointmentDateFilter").value=isoDay(); $("appointmentSearch").value=""; switchAdminView("appointments"); });
   bind("saleService", "change", syncSalePrice);
   bind("saleBarber", "change", syncSaleChair);
   bind("clientDate", "change", () => {
     updateSelectedDateSummary();
-    renderAvailableTimes();
+    subscribeClientDay();
   });
   bind("clientDate", "input", () => {
     updateSelectedDateSummary();
-    renderAvailableTimes();
+    subscribeClientDay();
   });
   bind("clientDatePickerBtn", "click", openClientDatePicker);
   document.querySelectorAll("[data-date-offset]").forEach(btn =>
@@ -356,7 +387,7 @@ function wireStaticUI() {
   });
 
   ["quickSaleBtn","newSaleBtn"].forEach(id =>
-    bind(id, "click", () => openModal("saleModal"))
+    bind(id, "click", () => { renderSelectors(); openModal("saleModal"); })
   );
 
   bind("addBarberBtn", "click", () => openModal("barberModal"));
@@ -400,13 +431,13 @@ function wireStaticUI() {
 
   bind("adminLoginForm", "submit", adminLogin);
   bind("barberLoginForm", "submit", barberLogin);
-  bind("barberChargeForm", "submit", submitBarberChargeRequest);
+  bind("barberChargeForm", "submit", lockedForm(submitBarberChargeRequest));
   bind("barberChargeService", "change", syncBarberChargePrice);
   bind("barberChargeChair", "change", renderBarberChargePreview);
   bind("barberChargePrice", "input", renderBarberChargePreview);
   bind("barberChargePayment", "change", renderBarberChargePreview);
   bind("barberAddProductBtn", "click", addProductToBarberCharge);
-  bind("saleForm", "submit", saveSale);
+  bind("saleForm", "submit", lockedForm(saveSale));
   bind("barberForm", "submit", createBarber);
   bind("commissionForm", "submit", saveBarberCommissions);
   bind("barberChairForm", "submit", saveBarberFixedChair);
@@ -548,48 +579,47 @@ async function ensureSeedData() {
   if (changes) await batch.commit();
 }
 
+function watchAdmin(name, ref, onData) {
+  adminFeedStatus.set(name,"loading");
+  unsubscribers.push(onSnapshot(ref,{includeMetadataChanges:true}, snap => {
+    adminFeedStatus.set(name,snap.metadata.fromCache?"cached":"ready");
+    onData(snap);
+    scheduleAdminRender();
+  }, err => {
+    adminFeedStatus.set(name,"error");
+    console.error("Error de sincronización:",name,err);
+    scheduleAdminRender();
+  }));
+}
+
 function subscribeAdmin() {
   cleanupListeners();
-
-  unsubscribers.push(onSnapshot(collection(db, "chairs"), snap => {
-    state.chairs = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.order||999)-(b.order||999));
-    scheduleAdminRender();
-  }));
-
-  unsubscribers.push(onSnapshot(query(collection(db, "users"), where("role","==","barber")), snap => {
-    state.barbers = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.name||"").localeCompare(b.name||""));
-    scheduleAdminRender();
-  }));
-
-  unsubscribers.push(onSnapshot(collection(db, "services"), snap => {
-    state.services = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.order||999)-(b.order||999));
-    scheduleAdminRender();
-  }));
-
-  unsubscribers.push(onSnapshot(collection(db, "products"), snap => {
-    state.products = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.order||999)-(b.order||999));
-    scheduleAdminRender();
-  }));
-
-  unsubscribers.push(onSnapshot(collection(db, "sales"), snap => {
-    state.sales = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    scheduleAdminRender();
-  }));
-
-  unsubscribers.push(onSnapshot(collection(db, "chargeRequests"), snap => {
-    state.chargeRequests = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    scheduleAdminRender();
-  }));
-
-  unsubscribers.push(onSnapshot(collection(db, "appointments"), snap => {
-    state.appointments = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    scheduleAdminRender();
-  }));
-
-  unsubscribers.push(onSnapshot(query(collection(db, "bookedSlots"), where("date",">=",isoDay())), snap => {
-    state.bookedSlots = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    scheduleAdminRender();
-  }, err => console.error("No se pudieron cargar los horarios", err)));
+  adminActiveView = "dashboard";
+  switchAdminView("dashboard");
+  watchAdmin("perfil",doc(db,"users",auth.currentUser.uid), snap => {
+    if (snap.metadata.fromCache) return;
+    if (!snap.exists() || snap.data().active !== true || snap.data().role !== "admin") { logout(); return; }
+    currentAdmin = {id:snap.id,...snap.data()};
+  });
+  watchAdmin("puestos",collection(db,"chairs"),snap => {
+    state.chairs = snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.order||999)-(b.order||999));
+  });
+  watchAdmin("barberos",query(collection(db,"users"),where("role","==","barber")),snap => {
+    state.barbers = snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.name||"").localeCompare(b.name||""));
+  });
+  watchAdmin("servicios",collection(db,"services"),snap => {
+    state.services = snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.order||999)-(b.order||999));
+  });
+  watchAdmin("productos",collection(db,"products"),snap => {
+    state.products = snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(a.order||999)-(b.order||999));
+  });
+  watchAdmin("ventas",collection(db,"sales"),snap => {state.sales=snap.docs.map(d=>({id:d.id,...d.data()}));});
+  watchAdmin("cobros",collection(db,"chargeRequests"),snap => {state.chargeRequests=snap.docs.map(d=>({id:d.id,...d.data()}));});
+  watchAdmin("citas",collection(db,"appointments"),snap => {state.appointments=snap.docs.map(d=>({id:d.id,...d.data()}));});
+  watchAdmin("horarios",query(collection(db,"bookedSlots"),where("date",">=",isoDay())),snap => {
+    state.bookedSlots=snap.docs.map(d=>({id:d.id,...d.data()}));
+  });
+  scheduleAdminRender();
 }
 
 function subscribeBarber(uid) {
@@ -616,9 +646,9 @@ function subscribeBarber(uid) {
   }));
 
   unsubscribers.push(onSnapshot(doc(db, "users", uid), snap => {
-    if (!snap.exists()) return;
+    if (!snap.exists()) { if (!snap.metadata.fromCache) logout(); return; }
     currentBarber = { id:snap.id, ...snap.data() };
-    if (currentBarber.active === false) return logout();
+    if (currentBarber.active !== true || currentBarber.role !== "barber") return logout();
     scheduleBarberRender();
   }));
 
@@ -651,32 +681,53 @@ function subscribeClient(uid) {
     renderClientAppointments();
   }));
 
-  unsubscribers.push(onSnapshot(query(collection(db, "bookedSlots"), where("date",">=",isoDay())), snap => {
-    state.bookedSlots = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    bookingSlotsReady = true;
-    renderAvailableTimes();
-  }, err => {
-    bookingSlotsReady = false;
-    renderAvailableTimes();
-    toast(firebaseErrorMessage(err, "No se pudieron consultar los horarios."));
-  }));
-
   $("clientDate").min = isoDay();
   const maxBookingDate = new Date(isoDay()+"T12:00:00-05:00");
   maxBookingDate.setUTCFullYear(maxBookingDate.getUTCFullYear() + 1);
   $("clientDate").max = isoDay(maxBookingDate);
-  if (!$("clientDate").value) $("clientDate").value = isoDay();
+  if (!$("clientDate").value || $("clientDate").value < isoDay()) $("clientDate").value = isoDay();
+  subscribeClientDay();
   updateSelectedDateSummary();
   renderClientOptions();
   renderClientAppointments();
 }
 
+function subscribeClientDay(force=false) {
+  if (currentRole !== "client") return;
+  const day=$("clientDate").value;
+  if (!force && day===bookingSlotsDay && bookingSlotsUnsub) { renderAvailableTimes(); return; }
+  bookingSlotsUnsub?.();
+  bookingSlotsUnsub=null;
+  bookingSlotsDay=day;
+  bookingSlotsReady=false;
+  state.bookedSlots=[];
+  const generation=++bookingSlotsGeneration;
+  renderAvailableTimes();
+  if (!day) return;
+  bookingSlotsUnsub=onSnapshot(query(collection(db,"bookedSlots"),where("date","==",day)),{includeMetadataChanges:true},snap=>{
+    if (generation!==bookingSlotsGeneration || currentRole!=="client") return;
+    state.bookedSlots=snap.docs.map(d=>({id:d.id,...d.data()}));
+    bookingSlotsReady=!snap.metadata.fromCache;
+    renderAvailableTimes();
+  },err=>{
+    if (generation!==bookingSlotsGeneration) return;
+    bookingSlotsReady=false;
+    bookingSlotsUnsub=null;
+    renderAvailableTimes();
+    toast(firebaseErrorMessage(err,"No se pudieron consultar los horarios."));
+  });
+}
+
 function switchAdminView(name) {
+  if (!$("view-"+name)) return;
+  const changed=adminActiveView!==name;
+  adminActiveView=name;
   document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
   document.querySelectorAll(".nav-item").forEach(v => v.classList.remove("active"));
   $(`view-${name}`).classList.add("active");
   const btn = document.querySelector(`[data-view="${name}"]`);
   if (btn) btn.classList.add("active");
+  document.querySelectorAll(".nav-item").forEach(item => item.setAttribute("aria-current",item===btn?"page":"false"));
 
   const titles = {
     dashboard:"Dashboard", sales:"Cobros", appointments:"Citas",
@@ -688,6 +739,8 @@ function switchAdminView(name) {
   const dashboardTopbar = document.querySelector(".dashboard-topbar");
   if (dashboardTopbar) dashboardTopbar.classList.toggle("dashboard-mode", name === "dashboard");
   $("adminSidebar").classList.remove("open");
+  if (currentRole==="admin") renderAdminAll();
+  if (changed) window.scrollTo(0,0);
 }
 
 function scheduleAdminRender() {
@@ -702,17 +755,40 @@ function scheduleBarberRender() {
 
 function renderAdminAll() {
   if (currentRole !== "admin") return;
-  renderSelectors();
-  renderDashboard();
-  renderSales();
-  renderPendingChargeRequests();
-  renderAppointments();
-  renderBarbers();
-  renderChairs();
-  renderServices();
-  renderProducts();
-  renderReports();
-  hydrateBarberChairSelectors();
+  renderAdminSyncState();
+  // Paint only the visible module; hidden tables and charts can be expensive.
+  switch(adminActiveView) {
+    case "dashboard": renderDashboard(); break;
+    case "sales": renderSales(); renderPendingChargeRequests(); break;
+    case "appointments": renderAppointments(); break;
+    case "barbers": renderBarbers(); hydrateBarberChairSelectors(); break;
+    case "chairs": renderChairs(); hydrateBarberChairSelectors(); break;
+    case "services": renderServices(); break;
+    case "products": renderProducts(); break;
+    case "reports": renderReports(); break;
+  }
+  if ($("saleModal")?.classList.contains("show")) renderSelectors();
+  if ($("todayAppointmentsModal")?.classList.contains("show")) renderAdminAppointmentsModal(dashboardPeriod(),$("todayAppointmentsModal").dataset.forceToday==="true");
+}
+
+function renderAdminSyncState() {
+  const node=$("adminSyncState");
+  if (!node) return;
+  const feeds=[...adminFeedStatus.values()];
+  const status=feeds.includes("error")?"error":(!feeds.length||feeds.includes("loading"))?"loading":feeds.includes("cached")?"cached":"ready";
+  node.dataset.state=status;
+  node.textContent={error:"Sincronización incompleta",loading:"Sincronizando",cached:"Datos en caché",ready:"Sincronizado"}[status];
+}
+function renderDashboardAttention() {
+  const active=state.appointments.filter(a=>!["completed","cancelled"].includes(a.status));
+  const pending=state.chargeRequests.filter(r=>r.status==="pending").length;
+  const unassigned=active.filter(appointmentNeedsBarber).length;
+  const next=active.filter(a=>a.date===isoDay()).sort((a,b)=>String(a.time).localeCompare(String(b.time)))
+    .find(a=>chairAppointmentDateTime(a)>=new Date());
+  $("attentionCashCount").textContent=pending;
+  $("attentionAssignmentsCount").textContent=unassigned;
+  $("attentionNextTime").textContent=next ? next.time : "—";
+  $("attentionNextName").textContent=next ? next.clientName+" · "+next.serviceName : "Sin próximas citas hoy";
 }
 
 function renderSelectors() {
@@ -791,6 +867,7 @@ function renderDashboard() {
   $("statAppointmentsMeta").textContent = `${da.filter(a=>a.status==="pending").length} pendientes · Ver detalle`;
 
   renderDashboardChairStatus();
+  renderDashboardAttention();
 
   if ($("dashboardChairKicker")) $("dashboardChairKicker").textContent = `PUESTOS · ${periodTitle}`;
   if ($("dashboardChairHeading")) $("dashboardChairHeading").textContent = singleToday ? "Producción diaria por puesto" : "Producción por puesto";
@@ -1478,6 +1555,8 @@ async function approveChargeRequest(requestId) {
 
       const request = requestSnap.data();
       if (request.status !== "pending") throw new Error("Esta solicitud ya fue procesada");
+      const existingSale = await transaction.get(saleRef);
+      if (existingSale.exists()) throw new Error("Este cobro ya tiene una venta registrada");
 
       const barberRef = doc(db, "users", request.barberId);
       const barberSnap = await transaction.get(barberRef);
@@ -1488,13 +1567,21 @@ async function approveChargeRequest(requestId) {
 
       const requestedProducts = Array.isArray(request.products) ? request.products : [];
       const productStockUpdates = [];
+      const seenProducts = new Set();
+      let verifiedProductCents = 0;
+      if (requestedProducts.length > 100) throw new Error("Demasiados productos en una solicitud");
       for (const item of requestedProducts) {
+        if (!item.productId || seenProducts.has(item.productId) || !Number.isSafeInteger(Number(item.qty)) || Number(item.qty)<=0) throw new Error("Producto o cantidad inválida en la solicitud");
+        seenProducts.add(item.productId);
         const productRef = doc(db, "products", item.productId);
         const productSnap = await transaction.get(productRef);
         if (!productSnap.exists()) throw new Error(`Producto no encontrado: ${item.name || "Producto"}`);
         const productData = productSnap.data();
         const availableStock = Math.max(0, Number(productData.stock || 0));
-        const soldQty = Math.max(0, Number(item.qty || 0));
+        const soldQty = Number(item.qty);
+        const priceCents = Math.round(Number(productData.price)*100);
+        if (!Number.isSafeInteger(priceCents) || priceCents<0 || productData.active===false || Math.round(Number(item.unitPrice)*100)!==priceCents || Math.round(Number(item.subtotal)*100)!==priceCents*soldQty) throw new Error("El precio o estado de un producto cambió. Rechaza y solicita un nuevo cobro.");
+        verifiedProductCents += priceCents*soldQty;
         if (soldQty > availableStock) {
           throw new Error(`STOCK:${productData.name || item.name || "Producto"}:${availableStock}`);
         }
@@ -1508,13 +1595,14 @@ async function approveChargeRequest(requestId) {
       const productTotal = Number(request.productTotal || 0);
       const total = +(servicePrice + productTotal).toFixed(2);
 
-      if (servicePrice <= 0 || total <= 0) throw new Error("Precio inválido");
+      if (!Number.isFinite(servicePrice) || servicePrice<=0 || !Number.isFinite(total) || total<=0 || Math.round(productTotal*100)!==verifiedProductCents || Math.round(Number(request.price)*100)!==Math.round(total*100)) throw new Error("Totales de la solicitud inválidos");
 
       const payment = request.payment || "Efectivo";
 
       // Comisiones independientes configuradas por el administrador.
       const serviceCommission = Number(barber.commission ?? 50);
       const productCommission = Number(barber.productCommission ?? 0);
+      if (![serviceCommission,productCommission].every(n=>Number.isFinite(n)&&n>=0&&n<=100)) throw new Error("Corrige las comisiones del barbero antes de aprobar");
 
       const serviceBarberAmount = +(servicePrice * serviceCommission / 100).toFixed(2);
       const productBarberAmount = +(productTotal * productCommission / 100).toFixed(2);
@@ -1595,15 +1683,16 @@ async function approveChargeRequest(requestId) {
 async function rejectChargeRequest(requestId) {
   if (!confirm("¿Rechazar este trabajo enviado por el barbero? No se registrará la venta ni se acreditará comisión.")) return;
   try {
-    await updateDoc(doc(db, "chargeRequests", requestId), {
-      status:"rejected",
-      rejectedBy:auth.currentUser.uid,
-      rejectedAt:serverTimestamp()
+    await runTransaction(db, async tx=>{
+      const ref=doc(db,"chargeRequests",requestId);
+      const snap=await tx.get(ref);
+      if (!snap.exists() || snap.data().status!=="pending") throw new Error("La solicitud ya fue procesada");
+      tx.update(ref,{status:"rejected",rejectedBy:auth.currentUser.uid,rejectedAt:serverTimestamp()});
     });
     toast("Cobro rechazado.");
   } catch (err) {
     console.error(err);
-    toast(firebaseErrorMessage(err, "No se pudo rechazar el cobro."));
+    toast(firebaseErrorMessage(err, err?.message || "No se pudo rechazar el cobro."));
   }
 }
 
@@ -1614,11 +1703,12 @@ async function saveSale(e) {
   const service = state.services.find(x => x.id === $("saleService").value);
   const total = Number($("salePrice").value);
 
-  if (!barber || !service || total <= 0) return toast("Revisa los datos del cobro.");
+  if (!barber || barber.active===false || !service || service.active===false || !Number.isFinite(total) || total<=0) return toast("Revisa los datos del cobro.");
   if (!chair) return toast("Ese barbero no tiene puesto fijo asignado.");
 
   try {
     const commission = Number(barber.commission ?? 50);
+    if (!Number.isFinite(commission)||commission<0||commission>100) throw new Error("Comisión inválida");
     const barberAmount = +(total * commission / 100).toFixed(2);
 
     await setDoc(doc(collection(db, "sales")), {
@@ -1666,6 +1756,7 @@ function assignmentOptionsForAppointment(appointment) {
 }
 
 function openDashboardAppointmentsModal() {
+  $("todayAppointmentsModal").dataset.forceToday="false";
   const period = dashboardPeriod();
   renderAdminAppointmentsModal(period, false);
   openModal("todayAppointmentsModal");
@@ -1734,6 +1825,7 @@ function renderAdminAppointmentsModal(period, forceToday = false) {
 }
 
 function openTodayAppointmentsModal() {
+  $("todayAppointmentsModal").dataset.forceToday="true";
   renderAdminAppointmentsModal({ start:isoDay(), end:isoDay(), label:shortDayLabel(isoDay()) }, true);
   openModal("todayAppointmentsModal");
 }
@@ -1820,7 +1912,8 @@ async function assignBarberToAppointment(appointmentId, barberId) {
           (oldSlotSnap.data().appointmentId && oldSlotSnap.data().appointmentId !== appointmentId)) throw new Error("SLOT_MISMATCH");
 
       if (!["pending","confirmed"].includes(appt.status)) throw new Error("Cita no activa");
-      const duration = chairAppointmentDuration(appt);
+      if (appt.date !== localAppt.date || appt.time !== localAppt.time) throw new Error("SLOT_MISMATCH");
+      const duration = serviceMinutes(appt.duration ?? oldSlotSnap.data().duration ?? chairAppointmentDuration(appt));
       await assertFreeInTransaction(tx, barber.id, appt.date, appt.time, duration, oldSlotId, "BARBER_BUSY");
 
       if (newSlotId !== oldSlotId) {
@@ -1829,6 +1922,8 @@ async function assignBarberToAppointment(appointmentId, barberId) {
           slotId:newSlotId,
           appointmentId,
           duration,
+          startIndex:bookingIndex(appt.time),
+          startAt:chairAppointmentDateTime(appt),
           ownerUid:appt.ownerUid,
           barberId:barber.id,
           date:appt.date,
@@ -1842,6 +1937,8 @@ async function assignBarberToAppointment(appointmentId, barberId) {
           barberId:barber.id,
           appointmentId,
           duration,
+          startIndex:bookingIndex(appt.time),
+          startAt:chairAppointmentDateTime(appt),
           status:appt.status || "pending",
           updatedAt:serverTimestamp()
         }, { merge:true });
@@ -1853,6 +1950,9 @@ async function assignBarberToAppointment(appointmentId, barberId) {
         reservedBarberId:barber.id,
         slotId:newSlotId,
         duration,
+        appointmentId,
+        startIndex:bookingIndex(appt.time),
+        startAt:chairAppointmentDateTime(appt),
         needsAssignment:false,
         assignedBy:auth.currentUser.uid,
         assignedAt:serverTimestamp(),
@@ -1872,12 +1972,12 @@ async function assignBarberToAppointment(appointmentId, barberId) {
 
 function renderAppointments() {
   const filter = $("appointmentFilter").value;
-
-  let rows = state.appointments
-    .filter(a => !["completed","cancelled"].includes(a.status))
+  const filters={date:$("appointmentDateFilter")?.value||"",search:$("appointmentSearch")?.value||""};
+  let rows=filterAppointmentRows(state.appointments.filter(a=>!["completed","cancelled"].includes(a.status)),filters)
     .sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
-
-  if (filter !== "all") rows = rows.filter(x => x.status === filter);
+  if (filter==="unassigned") rows=rows.filter(appointmentNeedsBarber);
+  else if (filter!=="all") rows=rows.filter(x=>x.status===filter);
+  if ($("appointmentResultCount")) $("appointmentResultCount").textContent=rows.length+" cita"+(rows.length===1?"":"s");
 
   $("appointmentCards").innerHTML = rows.length ? rows.map(a => `
     <article class="appointment-card ${appointmentNeedsBarber(a) ? "appointment-needs-barber" : ""}">
@@ -1912,8 +2012,7 @@ function renderAppointments() {
     </article>
   `).join("") : `<div class="empty">No hay citas activas en esta categoría.</div>`;
 
-  const completed = state.appointments
-    .filter(a => a.status === "completed")
+  const completed = filterAppointmentRows(state.appointments.filter(a => ["completed","cancelled"].includes(a.status)),filters)
     .sort((a,b)=>(b.date+b.time).localeCompare(a.date+a.time));
 
   const completedNode = $("completedAppointmentsRows");
@@ -1926,8 +2025,9 @@ function renderAppointments() {
         <td>${escapeHtml(a.serviceName || "Servicio")}</td>
         <td>${escapeHtml(a.barberName || "Barbero")}</td>
         <td>${money(a.servicePrice || 0)}</td>
+        <td><span class="status ${a.status}">${statusLabel(a.status)}</span></td>
       </tr>
-    `).join("") : `<tr><td colspan="6" class="empty">Todavía no hay citas completadas.</td></tr>`;
+    `).join("") : `<tr><td colspan="7" class="empty">No hay citas finalizadas que coincidan.</td></tr>`;
   }
 
   document.querySelectorAll("[data-appt][data-status]").forEach(btn =>
@@ -1943,6 +2043,7 @@ function renderAppointments() {
 }
 
 async function changeAppointment(id, status) {
+  if (status==="cancelled" && !window.confirm("¿Cancelar esta cita y liberar su horario? El historial se conservará.")) return;
   try {
     await runTransaction(db, async tx => {
       const ref = doc(db, "appointments", id);
@@ -3740,12 +3841,13 @@ async function submitBarberChargeRequest(e) {
     qty:Number(item.qty || 0),
     subtotal:+(Number(item.unitPrice || 0) * Number(item.qty || 0)).toFixed(2)
   }));
+  if (products.length>100) return toast("Divide el cobro en solicitudes de hasta 100 productos distintos.");
   const productTotal = +barberProductSubtotal().toFixed(2);
   const total = +(Number(servicePrice || 0) + productTotal).toFixed(2);
   const payment = $("barberChargePayment").value;
   const note = $("barberChargeNote").value.trim();
 
-  if (!service || !chair || !servicePrice || servicePrice <= 0 || !payment) {
+  if (!service || !chair || !Number.isFinite(servicePrice) || servicePrice <= 0 || !payment) {
     return toast(!chair ? "No tienes un puesto fijo activo. Solicita al administrador que te asigne uno." : "Revisa servicio, precio y método de pago.");
   }
 
@@ -3959,6 +4061,7 @@ async function toggleCurrentBarberChairOccupied() {
   if (currentRole !== "barber" || !currentBarber?.chairId) return toast("No tienes un puesto asignado.");
   const btn = $("toggleBarberAvailabilityBtn");
   const badge = $("barberAvailabilityBadge");
+  if (btn?.disabled) return;
   btn?.classList.add("state-changing");
   badge?.classList.add("state-changing");
   try {
@@ -4125,6 +4228,8 @@ function renderBarberTodayAppointmentsModal() {
 
 function renderClientOptions() {
   if (currentRole !== "client") return;
+  if (booking.serviceId && !state.services.some(s=>s.id===booking.serviceId)) booking.serviceId=null;
+  if (booking.barberId && booking.barberId!==ANY_BARBER && !state.barbers.some(b=>b.id===booking.barberId)) booking.barberId=null;
 
   $("clientServiceOptions").innerHTML = state.services.length ? state.services.map(s => `
     <button type="button" class="choice service-choice ${booking.serviceId===s.id?"selected":""}" data-service="${s.id}">
@@ -4185,7 +4290,7 @@ function setClientDateOffset(offset) {
   d.setUTCDate(d.getUTCDate() + Number(offset || 0));
   $("clientDate").value = isoDay(d);
   updateSelectedDateSummary();
-  renderAvailableTimes();
+  subscribeClientDay();
 }
 
 function updateSelectedDateSummary() {
@@ -4198,7 +4303,7 @@ function updateSelectedDateSummary() {
   }
   const [y,m,d] = input.value.split("-").map(Number);
   const selected = new Date(y,m-1,d);
-  box.innerHTML = `<span>✓</span><div><b>${selected.toLocaleDateString("es-PA", {weekday:"long", day:"2-digit", month:"long", year:"numeric"})}</b><small>Ahora selecciona un barbero para consultar sus horas disponibles.</small></div>`;
+  box.innerHTML = `<span>✓</span><div><b>${selected.toLocaleDateString("es-PA", {weekday:"long", day:"2-digit", month:"long", year:"numeric"})}</b><small>Consulta los horarios disponibles para esta fecha.</small></div>`;
 }
 
 function selectedBookingDuration() {
@@ -4232,8 +4337,8 @@ function renderAvailableTimes() {
   const barberId = booking.barberId;
   const select = $("clientTime");
   const previous = select.value;
-  if (!day || !barberId || !booking.serviceId || !bookingSlotsReady) {
-    select.innerHTML = `<option value="">${!bookingSlotsReady ? "Consultando disponibilidad…" : "Selecciona servicio, fecha y barbero"}</option>`;
+  if (!day || !barberId || !booking.serviceId || !bookingSlotsReady || day!==bookingSlotsDay) {
+    select.innerHTML = `<option value="">${!bookingSlotsReady && day ? "Consultando disponibilidad…" : "Selecciona servicio, fecha y barbero"}</option>`;
     updateBookingSummary();
     return;
   }
@@ -4278,7 +4383,8 @@ async function createAppointment(e) {
   if (!booking.barberId) return toast("Selecciona un barbero o 'Sin preferencia'.");
   if (!clientName || !clientPhone) return toast("Completa tu nombre y teléfono.");
   const duration = serviceMinutes(service.duration);
-  if (!bookingSlotsReady || !validBookingStart(day,time,duration) || day > $("clientDate").max)
+  if (!SUPPORTED_DURATIONS.includes(duration)) return toast("Este servicio necesita una duración válida (30, 45, 60 o 90 minutos).");
+  if (!bookingSlotsReady || day!==bookingSlotsDay || !validBookingStart(day,time,duration) || day > $("clientDate").max)
     return toast("Selecciona un horario disponible dentro del horario de atención.");
   const candidates = wantsAny ? availableBarbersForSlot(day,time,duration)
     : state.barbers.filter(b => b.id === booking.barberId && b.active !== false && !isSlotOccupiedForBarber(b.id,day,time,duration));
@@ -4303,7 +4409,7 @@ async function createAppointment(e) {
           if (!validBookingStart(day,time,duration)) throw new Error("SLOT_TAKEN");
           await assertFreeInTransaction(tx,candidate.id,day,time,duration);
           const baseSlot = {slotId:id,appointmentId:apptRef.id,ownerUid:uid,barberId:candidate.id,
-            date:day,time,duration,status:"pending",createdAt:serverTimestamp(),updatedAt:serverTimestamp()};
+            date:day,time,startIndex:bookingIndex(time),startAt:new Date(day+"T"+time+":00-05:00"),duration,status:"pending",createdAt:serverTimestamp(),updatedAt:serverTimestamp()};
           tx.set(slotRef,baseSlot);
           tx.set(apptRef,{...baseSlot,clientName,clientPhone,serviceId:service.id,
             serviceName:service.name,servicePrice:Number(service.price),
@@ -4321,6 +4427,7 @@ async function createAppointment(e) {
     booking = {serviceId:null,barberId:null};
     $("clientDate").value = isoDay();
     updateSelectedDateSummary();
+    subscribeClientDay();
     renderClientOptions();
     toast(wantsAny ? "¡Cita reservada! El administrador asignará tu barbero." : "¡Cita reservada! Pendiente de confirmación.");
   } catch (err) {
@@ -4807,7 +4914,7 @@ async function main() {
   wireStaticUI();
   const todayLabel = $("todayLabel");
   if (todayLabel) {
-    todayLabel.textContent = new Date().toLocaleDateString("es-PA", { weekday:"long", day:"2-digit", month:"long" });
+    todayLabel.textContent = new Date().toLocaleDateString("es-PA", { timeZone:"America/Panama", weekday:"long", day:"2-digit", month:"long" });
   }
 
   const ready = await initFirebase();

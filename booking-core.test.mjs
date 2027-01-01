@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {panamaDay,panamaMinutes,timeMinutes,bookingTimes,validBookingStart,overlaps,conflictsWithSlot,serviceMinutes} from "./booking-core.mjs";
+import {panamaDay,panamaMinutes,timeMinutes,bookingTimes,validBookingStart,overlaps,conflictsWithSlot,serviceMinutes,historicalSlotMinutes,bookingIndex,relevantNeighbors,filterAppointmentRows} from "./booking-core.mjs";
 
 test("Panama calendar stays on previous day before UTC 05:00",()=>{
   const now=new Date("2027-01-02T02:15:00Z");
@@ -39,4 +39,22 @@ test("invalid time and missing historical duration have predictable behavior",()
   assert.equal(Number.isNaN(timeMinutes("25:00")),true);
   assert.equal(Number.isNaN(timeMinutes("09:99")),true);
   assert.equal(serviceMinutes(undefined),30);
+});
+
+test("historical slots fail safely and grid indexes match the backend rules",()=>{
+  assert.equal(historicalSlotMinutes(undefined),90);
+  assert.equal(historicalSlotMinutes(45),45);
+  assert.equal(bookingIndex("09:00"),0);
+  assert.equal(bookingIndex("18:30"),19);
+  assert.equal(bookingIndex("09:15"),-1);
+  assert.deepEqual(relevantNeighbors(4,90),[2,3,5,6]);
+  assert.deepEqual(relevantNeighbors(0,30),[]);
+  assert.deepEqual(relevantNeighbors(19,45),[17,18]);
+  assert.equal(validBookingStart("2027-01-02","11:00",15,new Date("2027-01-01T12:00:00Z")),false);
+});
+test("admin search is accent-insensitive and date filters compose",()=>{
+  const rows=[{clientName:"Ana Pérez",date:"2027-01-01",status:"pending"},{clientName:"Luis",clientPhone:"6000-1234",date:"2027-01-02",status:"cancelled"}];
+  assert.equal(filterAppointmentRows(rows,{search:"perez"}).length,1);
+  assert.equal(filterAppointmentRows(rows,{search:"1234",date:"2027-01-02"}).length,1);
+  assert.equal(filterAppointmentRows(rows,{search:"perez",status:"cancelled"}).length,0);
 });
