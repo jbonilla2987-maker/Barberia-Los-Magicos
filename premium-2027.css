@@ -1,0 +1,16 @@
+/* V43: incremental polish, preserves existing layout and branding. */
+.booking-summary{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:16px 18px;border:1px solid rgba(215,173,86,.35);border-radius:16px;background:linear-gradient(120deg,rgba(215,173,86,.10),rgba(255,255,255,.025));margin:12px 0;color:var(--gold2);font-size:14px}
+.booking-summary div{min-width:0}
+.booking-summary strong,.booking-summary small{display:block;overflow-wrap:anywhere}
+.booking-summary strong{color:#f5f3ee;font-size:16px}
+.booking-summary small{margin-top:5px;color:var(--muted);font-size:12px;line-height:1.45}
+.booking-summary b{font-size:22px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.booking-submit:disabled{opacity:.65;cursor:wait}
+:where(button,a,input,select,textarea):focus-visible{outline:2px solid #e6c57d;outline-offset:3px}
+#view-dashboard .stat-card{transition:border-color .2s ease,box-shadow .2s ease}
+#view-dashboard .stat-card:hover{border-color:rgba(215,173,86,.28);box-shadow:0 10px 28px rgba(0,0,0,.24)}
+#view-dashboard .stat-card>strong,.appointment-card .appt-time{font-variant-numeric:tabular-nums}
+.appointment-card{border-radius:18px}
+.appointment-card .appt-actions{flex-wrap:wrap;gap:8px}
+@media(max-width:520px){.booking-summary{padding:13px 14px}.booking-summary b{font-size:19px}.booking-submit{min-height:48px}.appointment-card .appt-actions button{min-height:40px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
