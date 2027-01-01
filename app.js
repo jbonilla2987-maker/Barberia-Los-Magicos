@@ -1,4 +1,5 @@
 import { firebaseConfig, AUTH_ALIAS_DOMAIN } from "./firebase-config.js";
+import { panamaDay, serviceMinutes, bookingTimes, validBookingStart, conflictsWithSlot } from "./booking-core.mjs";
 
 import {
   initializeApp,
@@ -64,6 +65,10 @@ let currentChairReceiptContext = null;
 let currentPerformanceBarberId = null;
 let currentChairOpsId = null;
 let unsubscribers = [];
+let adminRenderFrame = null;
+let barberRenderFrame = null;
+let bookingInProgress = false;
+let bookingSlotsReady = false;
 
 const usdFormatter = new Intl.NumberFormat("es-PA", { style:"currency", currency:"USD" });
 
@@ -72,7 +77,7 @@ function money(v) {
 }
 
 function isoDay(d = new Date()) {
-  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  return panamaDay(d);
 }
 
 function jsDate(v) {
@@ -82,7 +87,7 @@ function jsDate(v) {
 }
 
 function todayIso(v) {
-  return jsDate(v).toISOString().slice(0,10) === isoDay();
+  return !!v && panamaDay(typeof v === "string" ? v : jsDate(v)) === isoDay();
 }
 
 function fmtDateTime(v) {
@@ -109,12 +114,11 @@ function statusLabel(v) {
 
 function monthKey(value = new Date()) {
   const d = value instanceof Date ? value : jsDate(value);
-  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`;
+  return panamaDay(typeof value === "string" ? value : d).slice(0,7);
 }
 
 function dayKey(value) {
-  const d = jsDate(value);
-  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  return value ? panamaDay(typeof value === "string" ? value : jsDate(value)) : "";
 }
 
 function monthLabel(key) {
@@ -202,6 +206,11 @@ function bind(id, eventName, handler) {
 }
 
 function cleanupListeners() {
+  if (adminRenderFrame !== null) cancelAnimationFrame(adminRenderFrame);
+  if (barberRenderFrame !== null) cancelAnimationFrame(barberRenderFrame);
+  adminRenderFrame = barberRenderFrame = null;
+  bookingSlotsReady = false;
+  for (const key of Object.keys(state)) state[key] = [];
   for (const unsub of unsubscribers) {
     try { unsub(); } catch {}
   }
@@ -405,6 +414,7 @@ function wireStaticUI() {
   bind("productForm", "submit", createProduct);
   bind("productStockForm", "submit", saveProductStock);
   bind("clientBookingForm", "submit", createAppointment);
+  bind("clientTime", "change", updateBookingSummary);
   bind("addChairBtn", "click", createChair);
   bind("chairAssignForm", "submit", saveChairAssignment);
   bind("chairOpsAssignBtn", "click", () => currentChairOpsId && openChairAssignmentModal(currentChairOpsId));
@@ -543,38 +553,43 @@ function subscribeAdmin() {
 
   unsubscribers.push(onSnapshot(collection(db, "chairs"), snap => {
     state.chairs = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.order||999)-(b.order||999));
-    renderAdminAll();
+    scheduleAdminRender();
   }));
 
   unsubscribers.push(onSnapshot(query(collection(db, "users"), where("role","==","barber")), snap => {
     state.barbers = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.name||"").localeCompare(b.name||""));
-    renderAdminAll();
+    scheduleAdminRender();
   }));
 
   unsubscribers.push(onSnapshot(collection(db, "services"), snap => {
     state.services = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.order||999)-(b.order||999));
-    renderAdminAll();
+    scheduleAdminRender();
   }));
 
   unsubscribers.push(onSnapshot(collection(db, "products"), snap => {
     state.products = snap.docs.map(d => ({ id:d.id, ...d.data() })).sort((a,b)=>(a.order||999)-(b.order||999));
-    renderAdminAll();
+    scheduleAdminRender();
   }));
 
   unsubscribers.push(onSnapshot(collection(db, "sales"), snap => {
     state.sales = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    renderAdminAll();
+    scheduleAdminRender();
   }));
 
   unsubscribers.push(onSnapshot(collection(db, "chargeRequests"), snap => {
     state.chargeRequests = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    renderAdminAll();
+    scheduleAdminRender();
   }));
 
   unsubscribers.push(onSnapshot(collection(db, "appointments"), snap => {
     state.appointments = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    renderAdminAll();
+    scheduleAdminRender();
   }));
+
+  unsubscribers.push(onSnapshot(query(collection(db, "bookedSlots"), where("date",">=",isoDay())), snap => {
+    state.bookedSlots = snap.docs.map(d => ({ id:d.id, ...d.data() }));
+    scheduleAdminRender();
+  }, err => console.error("No se pudieron cargar los horarios", err)));
 }
 
 function subscribeBarber(uid) {
@@ -582,39 +597,39 @@ function subscribeBarber(uid) {
 
   unsubscribers.push(onSnapshot(collection(db, "chairs"), snap => {
     state.chairs = snap.docs.map(d => ({ id:d.id, ...d.data() })).filter(x => x.active !== false).sort((a,b)=>(a.order||999)-(b.order||999));
-    renderBarberPortal();
+    scheduleBarberRender();
   }));
 
   unsubscribers.push(onSnapshot(collection(db, "services"), snap => {
     state.services = snap.docs.map(d => ({ id:d.id, ...d.data() })).filter(x => x.active !== false).sort((a,b)=>(a.order||999)-(b.order||999));
-    renderBarberPortal();
+    scheduleBarberRender();
   }));
 
   unsubscribers.push(onSnapshot(collection(db, "products"), snap => {
     state.products = snap.docs.map(d => ({ id:d.id, ...d.data() })).filter(x => x.active !== false).sort((a,b)=>(a.order||999)-(b.order||999));
-    renderBarberPortal();
+    scheduleBarberRender();
   }));
 
   unsubscribers.push(onSnapshot(query(collection(db, "chargeRequests"), where("barberId","==",uid)), snap => {
     state.chargeRequests = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    renderBarberPortal();
+    scheduleBarberRender();
   }));
 
   unsubscribers.push(onSnapshot(doc(db, "users", uid), snap => {
     if (!snap.exists()) return;
     currentBarber = { id:snap.id, ...snap.data() };
     if (currentBarber.active === false) return logout();
-    renderBarberPortal();
+    scheduleBarberRender();
   }));
 
   unsubscribers.push(onSnapshot(query(collection(db, "sales"), where("barberId","==",uid)), snap => {
     state.sales = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    renderBarberPortal();
+    scheduleBarberRender();
   }));
 
   unsubscribers.push(onSnapshot(query(collection(db, "appointments"), where("barberId","==",uid)), snap => {
     state.appointments = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    renderBarberPortal();
+    scheduleBarberRender();
   }));
 }
 
@@ -638,12 +653,17 @@ function subscribeClient(uid) {
 
   unsubscribers.push(onSnapshot(query(collection(db, "bookedSlots"), where("date",">=",isoDay())), snap => {
     state.bookedSlots = snap.docs.map(d => ({ id:d.id, ...d.data() }));
+    bookingSlotsReady = true;
     renderAvailableTimes();
+  }, err => {
+    bookingSlotsReady = false;
+    renderAvailableTimes();
+    toast(firebaseErrorMessage(err, "No se pudieron consultar los horarios."));
   }));
 
   $("clientDate").min = isoDay();
-  const maxBookingDate = new Date();
-  maxBookingDate.setFullYear(maxBookingDate.getFullYear() + 1);
+  const maxBookingDate = new Date(isoDay()+"T12:00:00-05:00");
+  maxBookingDate.setUTCFullYear(maxBookingDate.getUTCFullYear() + 1);
   $("clientDate").max = isoDay(maxBookingDate);
   if (!$("clientDate").value) $("clientDate").value = isoDay();
   updateSelectedDateSummary();
@@ -670,6 +690,16 @@ function switchAdminView(name) {
   $("adminSidebar").classList.remove("open");
 }
 
+function scheduleAdminRender() {
+  if (adminRenderFrame !== null) return;
+  adminRenderFrame = requestAnimationFrame(() => { adminRenderFrame = null; renderAdminAll(); });
+}
+
+function scheduleBarberRender() {
+  if (barberRenderFrame !== null) return;
+  barberRenderFrame = requestAnimationFrame(() => { barberRenderFrame = null; renderBarberPortal(); });
+}
+
 function renderAdminAll() {
   if (currentRole !== "admin") return;
   renderSelectors();
@@ -688,6 +718,9 @@ function renderAdminAll() {
 function renderSelectors() {
   const barbers = state.barbers.filter(x => x.active !== false);
   const services = state.services.filter(x => x.active !== false);
+  const previousBarber = $("saleBarber").value;
+  const previousService = $("saleService").value;
+  const previousPrice = $("salePrice").value;
 
   $("saleBarber").innerHTML = barbers.length
     ? barbers.map(x => `<option value="${x.id}">${escapeHtml(x.name)} · ${escapeHtml(x.chairName || "Sin puesto fijo")} · ${Number(x.commission ?? 50)}%</option>`).join("")
@@ -697,8 +730,11 @@ function renderSelectors() {
     ? services.map(x => `<option value="${x.id}">${escapeHtml(x.name)} · ${money(x.price)}</option>`).join("")
     : `<option value="">Sin servicios</option>`;
 
+  if (barbers.some(b => b.id === previousBarber)) $("saleBarber").value = previousBarber;
+  if (services.some(service => service.id === previousService)) $("saleService").value = previousService;
   syncSaleChair();
-  syncSalePrice();
+  if (previousService && $("saleService").value === previousService && previousPrice !== "") $("salePrice").value = previousPrice;
+  else syncSalePrice();
 }
 
 function syncSaleChair() {
@@ -1617,12 +1653,8 @@ function appointmentNeedsBarber(a) {
 }
 
 function barberIsFreeForAppointment(barberId, appointment) {
-  const targetSlotId = slotId(barberId, appointment.date, appointment.time);
-  return !state.bookedSlots.some(s =>
-    s.id === targetSlotId &&
-    s.status !== "cancelled" &&
-    s.id !== appointment.slotId
-  );
+  return !state.bookedSlots.some(s => conflictsWithSlot(s, barberId, appointment.date,
+    appointment.time, chairAppointmentDuration(appointment), appointment.slotId));
 }
 
 function assignmentOptionsForAppointment(appointment) {
@@ -1783,20 +1815,20 @@ async function assignBarberToAppointment(appointmentId, barberId) {
       const appt = apptSnap.data();
       const oldSlotId = appt.slotId || appointmentId;
       const oldSlotRef = doc(db, "bookedSlots", oldSlotId);
+      const oldSlotSnap = await tx.get(oldSlotRef);
+      if (!oldSlotSnap.exists() || oldSlotSnap.data().ownerUid !== appt.ownerUid ||
+          (oldSlotSnap.data().appointmentId && oldSlotSnap.data().appointmentId !== appointmentId)) throw new Error("SLOT_MISMATCH");
 
-      const newSlotSnap = await tx.get(newSlotRef);
-      if (
-        newSlotId !== oldSlotId &&
-        newSlotSnap.exists() &&
-        newSlotSnap.data().status !== "cancelled"
-      ) {
-        throw new Error("BARBER_BUSY");
-      }
+      if (!["pending","confirmed"].includes(appt.status)) throw new Error("Cita no activa");
+      const duration = chairAppointmentDuration(appt);
+      await assertFreeInTransaction(tx, barber.id, appt.date, appt.time, duration, oldSlotId, "BARBER_BUSY");
 
       if (newSlotId !== oldSlotId) {
         tx.delete(oldSlotRef);
         tx.set(newSlotRef, {
           slotId:newSlotId,
+          appointmentId,
+          duration,
           ownerUid:appt.ownerUid,
           barberId:barber.id,
           date:appt.date,
@@ -1808,6 +1840,8 @@ async function assignBarberToAppointment(appointmentId, barberId) {
       } else {
         tx.set(newSlotRef, {
           barberId:barber.id,
+          appointmentId,
+          duration,
           status:appt.status || "pending",
           updatedAt:serverTimestamp()
         }, { merge:true });
@@ -1818,6 +1852,7 @@ async function assignBarberToAppointment(appointmentId, barberId) {
         barberName:barber.name,
         reservedBarberId:barber.id,
         slotId:newSlotId,
+        duration,
         needsAssignment:false,
         assignedBy:auth.currentUser.uid,
         assignedAt:serverTimestamp(),
@@ -1909,30 +1944,34 @@ function renderAppointments() {
 
 async function changeAppointment(id, status) {
   try {
-    const appointment = state.appointments.find(a => a.id === id)
-      || state.clientAppointments?.find?.(a => a.id === id);
-    const bookedSlotId = appointment?.slotId || id;
-
-    const batch = writeBatch(db);
-
-    if (status === "cancelled") {
-      batch.delete(doc(db, "appointments", id));
-      batch.delete(doc(db, "bookedSlots", bookedSlotId));
-      await batch.commit();
-      toast("Cita cancelada y eliminada del sistema.");
-      return;
-    }
-
-    batch.update(doc(db, "appointments", id), { status, updatedAt:serverTimestamp() });
-    batch.update(doc(db, "bookedSlots", bookedSlotId), { status, updatedAt:serverTimestamp() });
-    await batch.commit();
-    toast(`Cita ${statusLabel(status).toLowerCase()}.`);
+    await runTransaction(db, async tx => {
+      const ref = doc(db, "appointments", id);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error("Cita no encontrada");
+      const appt = snap.data();
+      const allowed = (appt.status === "pending" && ["confirmed","cancelled"].includes(status))
+        || (appt.status === "confirmed" && ["completed","cancelled"].includes(status));
+      if (!allowed) throw new Error("INVALID_TRANSITION");
+      const slotRef = doc(db, "bookedSlots", appt.slotId || id);
+      const slot = await tx.get(slotRef);
+      if (slot.exists()) {
+        const data = slot.data();
+        if ((data.appointmentId && data.appointmentId !== id) || data.ownerUid !== appt.ownerUid) {
+          throw new Error("SLOT_MISMATCH");
+        }
+        tx.update(slotRef, { status, updatedAt:serverTimestamp() });
+      } else if (status !== "cancelled") {
+        throw new Error("SLOT_MISMATCH");
+      }
+      tx.update(ref, { status, updatedAt:serverTimestamp() });
+    });
+    toast(status === "cancelled" ? "Cita cancelada. Horario liberado; historial conservado." : `Cita ${statusLabel(status).toLowerCase()}.`);
   } catch (err) {
     console.error(err);
-    toast(firebaseErrorMessage(err, "No se pudo actualizar la cita."));
+    toast(String(err?.message).includes("INVALID_TRANSITION") ? "La cita ya cambió de estado."
+      : firebaseErrorMessage(err, "No se pudo actualizar la cita."));
   }
 }
-
 
 function activeChairOptions(selectedId = "") {
   const chairs = state.chairs.filter(c => c.active !== false);
@@ -2280,18 +2319,19 @@ function chairAppointmentDateTime(a) {
   if (!a?.date || !a?.time) return null;
   const rawTime = String(a.time).trim();
   const normalizedTime = /^\d{2}:\d{2}$/.test(rawTime) ? `${rawTime}:00` : rawTime;
-  const d = new Date(`${a.date}T${normalizedTime}`);
+  const d = new Date(`${a.date}T${normalizedTime}-05:00`);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
 function chairAppointmentDuration(a) {
   const service = state.services.find(s => s.id === a?.serviceId)
     || state.services.find(s => String(s.name || "").toLowerCase() === String(a?.serviceName || "").toLowerCase());
-  return Math.max(15, Number(service?.duration || 30));
+  return serviceMinutes(a?.duration ?? service?.duration);
 }
 
 function chairAppointmentData(chair) {
   const assignedIds = new Set(chairAssignedBarbers(chair.id, true).map(b => b.id));
+  if (currentRole === "barber" && currentBarber?.chairId === chair.id) assignedIds.add(currentBarber.id);
   if (!assignedIds.size) return { current:null, next:null };
   const now = new Date();
   const active = state.appointments
@@ -4119,7 +4159,6 @@ function renderClientOptions() {
     btn.addEventListener("click", () => {
       booking.barberId = btn.dataset.barber;
       renderClientOptions();
-      renderAvailableTimes();
     })
   );
 
@@ -4142,9 +4181,8 @@ function openClientDatePicker() {
 }
 
 function setClientDateOffset(offset) {
-  const d = new Date();
-  d.setHours(12,0,0,0);
-  d.setDate(d.getDate() + Number(offset || 0));
+  const d = new Date(isoDay()+"T12:00:00-05:00");
+  d.setUTCDate(d.getUTCDate() + Number(offset || 0));
   $("clientDate").value = isoDay(d);
   updateSelectedDateSummary();
   renderAvailableTimes();
@@ -4163,56 +4201,61 @@ function updateSelectedDateSummary() {
   box.innerHTML = `<span>✓</span><div><b>${selected.toLocaleDateString("es-PA", {weekday:"long", day:"2-digit", month:"long", year:"numeric"})}</b><small>Ahora selecciona un barbero para consultar sus horas disponibles.</small></div>`;
 }
 
-function isSlotOccupiedForBarber(barberId, day, time) {
-  return state.bookedSlots.some(s =>
-    s.date === day &&
-    s.time === time &&
-    s.barberId === barberId &&
-    s.status !== "cancelled"
+function selectedBookingDuration() {
+  return serviceMinutes(state.services.find(s => s.id === booking.serviceId)?.duration);
+}
+
+function isSlotOccupiedForBarber(barberId, day, time, duration = selectedBookingDuration()) {
+  return state.bookedSlots.some(s => conflictsWithSlot(s, barberId, day, time, duration));
+}
+
+function availableBarbersForSlot(day, time, duration = selectedBookingDuration()) {
+  return state.barbers.filter(b =>
+    b.active !== false && !isSlotOccupiedForBarber(b.id, day, time, duration)
   );
 }
 
-function availableBarbersForSlot(day, time) {
-  return state.barbers.filter(b =>
-    b.active !== false && !isSlotOccupiedForBarber(b.id, day, time)
-  );
+function updateBookingSummary() {
+  const box = $("bookingSummary");
+  if (!box) return;
+  const service = state.services.find(s => s.id === booking.serviceId);
+  const barber = state.barbers.find(b => b.id === booking.barberId);
+  const day = $("clientDate").value;
+  const time = $("clientTime").value;
+  if (!service) { box.textContent = "Selecciona un servicio para calcular tu reserva."; return; }
+  box.innerHTML = `<div><strong>${escapeHtml(service.name)}</strong><small>${selectedBookingDuration()} min · ${escapeHtml(barber?.name || (booking.barberId === ANY_BARBER ? "Sin preferencia" : "Elige barbero"))}${day && time ? " · "+escapeHtml(fmtDateOnly(day)+" "+time) : ""}</small></div><b>${money(service.price)}</b>`;
 }
 
 function renderAvailableTimes() {
   if (currentRole !== "client") return;
-
   const day = $("clientDate").value;
   const barberId = booking.barberId;
   const select = $("clientTime");
-
-  if (!day || !barberId) {
-    select.innerHTML = `<option value="">Selecciona fecha y barbero</option>`;
+  const previous = select.value;
+  if (!day || !barberId || !booking.serviceId || !bookingSlotsReady) {
+    select.innerHTML = `<option value="">${!bookingSlotsReady ? "Consultando disponibilidad…" : "Selecciona servicio, fecha y barbero"}</option>`;
+    updateBookingSummary();
     return;
   }
-
-  const slots = [];
-  const now = new Date();
-  const isToday = day === isoDay(now);
-  const minMinutesToday = (now.getHours() * 60) + now.getMinutes() + 30;
-
-  for (let h=9; h<19; h++) {
-    for (const m of [0,30]) {
-      const t = `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}`;
-      const slotMinutes = (h * 60) + m;
-      const isPast = isToday && slotMinutes < minMinutesToday;
-      if (isPast) continue;
-
-      const available = barberId === ANY_BARBER
-        ? availableBarbersForSlot(day, t).length > 0
-        : !isSlotOccupiedForBarber(barberId, day, t);
-
-      if (available) slots.push(t);
-    }
-  }
-
+  const duration = selectedBookingDuration();
+  const slots = bookingTimes().filter(t => validBookingStart(day,t,duration) &&
+    (barberId === ANY_BARBER
+      ? availableBarbersForSlot(day,t,duration).length > 0
+      : !isSlotOccupiedForBarber(barberId,day,t,duration)));
   select.innerHTML = slots.length
     ? `<option value="">Selecciona una hora</option>${slots.map(t=>`<option value="${t}">${t}</option>`).join("")}`
     : `<option value="">Sin horarios disponibles para esta fecha</option>`;
+  if (slots.includes(previous)) select.value = previous;
+  updateBookingSummary();
+}
+
+// Read the entire grid before writes. Concurrent app transactions that collide
+// on any candidate slot retry against the updated schedule.
+async function assertFreeInTransaction(tx, barberId, day, time, duration, ignoreSlotId="", errorCode="SLOT_TAKEN") {
+  const snapshots = await Promise.all(bookingTimes().map(t => tx.get(doc(db,"bookedSlots",slotId(barberId,day,t)))));
+  if (snapshots.some(s => s.exists() && conflictsWithSlot({id:s.id,...s.data()},barberId,day,time,duration,ignoreSlotId))) {
+    throw new Error(errorCode);
+  }
 }
 
 function slotId(barberId, day, time) {
@@ -4221,94 +4264,74 @@ function slotId(barberId, day, time) {
 
 async function createAppointment(e) {
   e.preventDefault();
-
+  if (bookingInProgress) return;
   if (!auth.currentUser?.isAnonymous) return toast("Vuelve al inicio y entra nuevamente como Cliente.");
-
-  const service = state.services.find(s => s.id === booking.serviceId);
+  const uid = auth.currentUser.uid;
+  const service = state.services.find(s => s.id === booking.serviceId && s.active !== false);
   const day = $("clientDate").value;
   const time = $("clientTime").value;
   const wantsAny = booking.barberId === ANY_BARBER;
-
+  const clientName = $("clientName").value.trim();
+  const clientPhone = $("clientPhone").value.trim();
+  const note = $("clientNote").value.trim();
   if (!service) return toast("Selecciona un servicio.");
   if (!booking.barberId) return toast("Selecciona un barbero o 'Sin preferencia'.");
-  if (!day || !time) return toast("Selecciona fecha y hora.");
-
-  const candidates = wantsAny
-    ? availableBarbersForSlot(day, time)
-    : state.barbers.filter(b => b.id === booking.barberId);
-
-  if (!candidates.length) {
-    renderAvailableTimes();
-    return toast("No hay barberos disponibles en ese horario.");
-  }
-
-  const apptRef = doc(collection(db, "appointments"));
-  let reserved = false;
-
-  for (const candidate of candidates) {
-    const id = slotId(candidate.id, day, time);
-    const slotRef = doc(db, "bookedSlots", id);
-
-    try {
-      await runTransaction(db, async tx => {
-        const slotSnap = await tx.get(slotRef);
-        if (slotSnap.exists() && slotSnap.data().status !== "cancelled") {
-          throw new Error("SLOT_TAKEN");
-        }
-
-        const baseSlot = {
-          slotId:id,
-          ownerUid:auth.currentUser.uid,
-          barberId:candidate.id,
-          date:day,
-          time,
-          status:"pending",
-          createdAt:serverTimestamp(),
-          updatedAt:serverTimestamp()
-        };
-
-        tx.set(slotRef, baseSlot);
-        tx.set(apptRef, {
-          ...baseSlot,
-          clientName:$("clientName").value.trim(),
-          clientPhone:$("clientPhone").value.trim(),
-          serviceId:service.id,
-          serviceName:service.name,
-          servicePrice:Number(service.price),
-
-          // Si el cliente no tiene preferencia, el puesto se reserva
-          // internamente para evitar sobreventa, pero el admin decide
-          // qué barbero quedará finalmente asignado.
-          barberId:wantsAny ? "unassigned" : candidate.id,
-          barberName:wantsAny ? "Por asignar" : candidate.name,
-          reservedBarberId:candidate.id,
-          needsAssignment:wantsAny,
-
-          note:$("clientNote").value.trim()
+  if (!clientName || !clientPhone) return toast("Completa tu nombre y teléfono.");
+  const duration = serviceMinutes(service.duration);
+  if (!bookingSlotsReady || !validBookingStart(day,time,duration) || day > $("clientDate").max)
+    return toast("Selecciona un horario disponible dentro del horario de atención.");
+  const candidates = wantsAny ? availableBarbersForSlot(day,time,duration)
+    : state.barbers.filter(b => b.id === booking.barberId && b.active !== false && !isSlotOccupiedForBarber(b.id,day,time,duration));
+  if (!candidates.length) return toast("No hay barberos disponibles en ese horario.");
+  const submit = e.target.querySelector('button[type="submit"]');
+  bookingInProgress = true;
+  if (submit) { submit.disabled = true; submit.textContent = "Reservando…"; }
+  try {
+    const apptRef = doc(collection(db,"appointments"));
+    let reserved = false;
+    for (const candidate of candidates) {
+      const id = slotId(candidate.id,day,time);
+      const slotRef = doc(db,"bookedSlots",id);
+      try {
+        await runTransaction(db, async tx => {
+          const liveBarber = await tx.get(doc(db,"publicBarbers",candidate.id));
+          const liveService = await tx.get(doc(db,"services",service.id));
+          if (!liveBarber.exists() || liveBarber.data().active === false) throw new Error("SLOT_TAKEN");
+          if (!liveService.exists() || liveService.data().active === false ||
+              serviceMinutes(liveService.data().duration) !== duration ||
+              Number(liveService.data().price) !== Number(service.price)) throw new Error("SERVICE_CHANGED");
+          if (!validBookingStart(day,time,duration)) throw new Error("SLOT_TAKEN");
+          await assertFreeInTransaction(tx,candidate.id,day,time,duration);
+          const baseSlot = {slotId:id,appointmentId:apptRef.id,ownerUid:uid,barberId:candidate.id,
+            date:day,time,duration,status:"pending",createdAt:serverTimestamp(),updatedAt:serverTimestamp()};
+          tx.set(slotRef,baseSlot);
+          tx.set(apptRef,{...baseSlot,clientName,clientPhone,serviceId:service.id,
+            serviceName:service.name,servicePrice:Number(service.price),
+            barberId:wantsAny?"unassigned":candidate.id,barberName:wantsAny?"Por asignar":candidate.name,
+            reservedBarberId:candidate.id,needsAssignment:wantsAny,note});
         });
-      });
-
-      reserved = true;
-      break;
-    } catch (err) {
-      if (!String(err?.message).includes("SLOT_TAKEN")) throw err;
+        reserved = true;
+        break;
+      } catch (err) {
+        if (!String(err?.message).includes("SLOT_TAKEN")) throw err;
+      }
     }
-  }
-
-  if (!reserved) {
+    if (!reserved) return toast("Ese horario acaba de llenarse. Elige otro.");
+    e.target.reset();
+    booking = {serviceId:null,barberId:null};
+    $("clientDate").value = isoDay();
+    updateSelectedDateSummary();
+    renderClientOptions();
+    toast(wantsAny ? "¡Cita reservada! El administrador asignará tu barbero." : "¡Cita reservada! Pendiente de confirmación.");
+  } catch (err) {
+    console.error(err);
+    toast(String(err?.message).includes("SERVICE_CHANGED") ? "El servicio cambió. Actualiza tu selección."
+      : firebaseErrorMessage(err,"No se pudo reservar. Inténtalo nuevamente."));
+  } finally {
+    bookingInProgress = false;
+    if (submit) { submit.disabled = false; submit.textContent = "Confirmar mi cita"; }
     renderAvailableTimes();
-    return toast("Ese horario acaba de llenarse. Elige otro.");
   }
-
-  e.target.reset();
-  booking = { serviceId:null, barberId:null };
-  $("clientDate").value = isoDay();
-  updateSelectedDateSummary();
-  renderClientOptions();
-  toast(wantsAny
-    ? "¡Cita reservada! El administrador asignará tu barbero."
-    : "¡Cita reservada! Pendiente de confirmación."
-  );
 }
 
 function renderClientAppointments() {
