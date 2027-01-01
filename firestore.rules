@@ -40,7 +40,14 @@ service cloud.firestore {
 
     match /chairs/{chairId} {
       allow read: if true;
-      allow create, update, delete: if isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isBarber() && myUser().data.chairId == chairId
+        && resource.data.active == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["operationalStatus","updatedAt"])
+        && request.resource.data.operationalStatus in ["available","occupied"]
+        && request.resource.data.updatedAt == request.time
+      );
     }
 
     match /services/{serviceId} {
@@ -79,49 +86,92 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
     }
 
+    // Each new client reservation creates an appointment and its slot atomically.
+    function matchesAppointment(slot, slotId) {
+      let a = getAfter(/databases/$(database)/documents/appointments/$(slot.appointmentId)).data;
+      return a.appointmentId == slot.appointmentId
+        && a.slotId == slotId
+        && a.ownerUid == slot.ownerUid
+        && a.reservedBarberId == slot.barberId
+        && a.date == slot.date && a.time == slot.time
+        && a.duration == slot.duration && a.status == "pending";
+    }
+
+    function newClientSlot(slotId) {
+      let s = request.resource.data;
+      return signedIn()
+        && s.keys().hasOnly(["slotId","appointmentId","ownerUid","barberId","date","time","duration","status","createdAt","updatedAt"])
+        && s.slotId == slotId
+        && s.appointmentId is string
+        && s.ownerUid == request.auth.uid
+        && s.status == "pending"
+        && s.barberId is string
+        && s.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && s.time.matches('^(09|1[0-8]):(00|30)$')
+        && slotId == s.barberId + "_" + s.date + "_" + s.time.replace(":", "")
+        && s.duration is int && s.duration > 0 && s.duration <= 600
+        && s.createdAt == request.time && s.updatedAt == request.time
+        && matchesAppointment(s, slotId);
+    }
+
+    function validService(a) {
+      let service = get(/databases/$(database)/documents/services/$(a.serviceId)).data;
+      let barber = get(/databases/$(database)/documents/publicBarbers/$(a.reservedBarberId)).data;
+      return service.active == true && barber.active == true
+        && a.duration == service.duration && a.servicePrice == service.price
+        && a.serviceName == service.name;
+    }
+
+    function matchesSlot(a, appointmentId) {
+      let s = getAfter(/databases/$(database)/documents/bookedSlots/$(a.slotId)).data;
+      return s.appointmentId == appointmentId && s.slotId == a.slotId
+        && s.ownerUid == a.ownerUid && s.barberId == a.reservedBarberId
+        && s.date == a.date && s.time == a.time && s.duration == a.duration
+        && s.status == "pending";
+    }
+
+    function validStatusChange() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status","updatedAt"])
+        && request.resource.data.updatedAt == request.time
+        && ((resource.data.status == "pending" && request.resource.data.status in ["confirmed","cancelled"])
+          || (resource.data.status == "confirmed" && request.resource.data.status in ["completed","cancelled"]));
+    }
+
     match /bookedSlots/{slotId} {
       allow read: if true;
-
-      allow create: if signedIn()
-        && request.resource.data.slotId == slotId
-        && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.status == "pending";
-
+      allow create: if isAdmin() || newClientSlot(slotId);
       allow update: if isAdmin()
-        || (
-          isBarber()
-          && resource.data.barberId == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status","updatedAt"])
-          && request.resource.data.status in ["confirmed","completed","cancelled"]
-        )
-        || (
-          signedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.status == "cancelled"
-          && request.resource.data.ownerUid == request.auth.uid
-          && request.resource.data.status == "pending"
-        );
-
+        || (isBarber() && resource.data.barberId == request.auth.uid && validStatusChange())
+        || (resource.data.status == "cancelled" && newClientSlot(slotId));
       allow delete: if isAdmin();
     }
 
     match /appointments/{appointmentId} {
-      allow create: if signedIn()
+      allow create: if isAdmin() || (
+        signedIn()
+        && request.resource.data.keys().hasOnly([
+          "slotId","appointmentId","ownerUid","barberId","date","time","duration","status","createdAt","updatedAt",
+          "clientName","clientPhone","serviceId","serviceName","servicePrice","barberName","reservedBarberId","needsAssignment","note"
+        ])
+        && request.resource.data.appointmentId == appointmentId
         && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.slotId == appointmentId
-        && request.resource.data.status == "pending";
+        && request.resource.data.status == "pending"
+        && request.resource.data.clientName is string && request.resource.data.clientName.size() > 0 && request.resource.data.clientName.size() <= 120
+        && request.resource.data.clientPhone is string && request.resource.data.clientPhone.size() > 0 && request.resource.data.clientPhone.size() <= 40
+        && request.resource.data.note is string && request.resource.data.note.size() <= 500
+        && request.resource.data.reservedBarberId is string
+        && (request.resource.data.barberId == request.resource.data.reservedBarberId
+          || (request.resource.data.barberId == "unassigned" && request.resource.data.needsAssignment == true))
+        && validService(request.resource.data)
+        && matchesSlot(request.resource.data, appointmentId)
+      );
 
       allow read: if isAdmin()
         || (isBarber() && resource.data.barberId == request.auth.uid)
         || (signedIn() && resource.data.ownerUid == request.auth.uid);
 
       allow update: if isAdmin()
-        || (
-          isBarber()
-          && resource.data.barberId == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status","updatedAt"])
-          && request.resource.data.status in ["confirmed","completed","cancelled"]
-        );
+        || (isBarber() && resource.data.barberId == request.auth.uid && validStatusChange());
 
       allow delete: if isAdmin();
     }
