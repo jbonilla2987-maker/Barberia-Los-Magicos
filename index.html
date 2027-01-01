@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Cormorant+Garamond:wght@600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="./styles.css?v=20260907-v42-dashboard-puesto-modal-publicacion">
+  <link rel="stylesheet" href="./premium-2027.css?v=1">
 </head>
 <body>
   <div id="toast" class="toast" aria-live="polite"></div>
@@ -611,7 +612,7 @@
       <div class="booking-layout">
         <form id="clientBookingForm" class="booking-card">
           <div class="step-title"><span>01</span><div><strong>Tus datos</strong><small>Para identificar tu reserva</small></div></div>
-          <div class="form-grid"><label>Nombre completo<input id="clientName" required placeholder="Tu nombre"></label><label>Teléfono<input id="clientPhone" required inputmode="tel" placeholder="6000-0000"></label></div>
+          <div class="form-grid"><label>Nombre completo<input id="clientName" required maxlength="120" autocomplete="name" placeholder="Tu nombre"></label><label>Teléfono<input id="clientPhone" required maxlength="40" type="tel" autocomplete="tel" inputmode="tel" placeholder="6000-0000"></label></div>
 
           <div class="step-title"><span>02</span><div><strong>Elige tu servicio</strong><small>Precio de referencia</small></div></div>
           <div id="clientServiceOptions" class="choice-grid"></div>
@@ -642,7 +643,8 @@
             <div id="selectedDateSummary" class="selected-date-summary">Selecciona una fecha para ver horarios disponibles.</div>
           </div>
 
-          <label>Nota opcional<textarea id="clientNote" rows="3" placeholder="Ej. corte bajo, barba perfilada..."></textarea></label>
+          <label>Nota opcional<textarea id="clientNote" maxlength="500" rows="3" placeholder="Ej. corte bajo, barba perfilada..."></textarea></label>
+          <div id="bookingSummary" class="booking-summary" role="status" aria-live="polite">Selecciona un servicio para calcular tu reserva.</div>
           <button class="primary-btn booking-submit" type="submit">Confirmar mi cita</button>
         </form>
 
@@ -1077,6 +1079,6 @@
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
-  <script type="module" src="./app.js?v=20260907-v42-dashboard-puesto-modal-publicacion"></script>
+  <script type="module" src="./app.js?v=20270101-v43-reservas"></script>
 </body>
 </html>
