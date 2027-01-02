@@ -40,7 +40,14 @@ service cloud.firestore {
 
     match /chairs/{chairId} {
       allow read: if true;
-      allow create, update, delete: if isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        isBarber() && myUser().data.chairId == chairId
+        && resource.data.active == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["operationalStatus","updatedAt"])
+        && request.resource.data.operationalStatus in ["available","occupied"]
+        && request.resource.data.updatedAt == request.time
+      );
     }
 
     match /services/{serviceId} {
@@ -53,6 +60,22 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
     }
 
+    function validChargeRequest(data) {
+      let chair = get(/databases/$(database)/documents/chairs/$(data.chairId)).data;
+      let svc = get(/databases/$(database)/documents/services/$(data.serviceId)).data;
+      return data.chairId == myUser().data.chairId && chair.active == true
+        && svc.active == true && data.serviceName == svc.name
+        && data.servicePrice is number && data.servicePrice > 0
+        && data.productTotal is number && data.productTotal >= 0
+        && data.products is list && data.products.size() <= 100
+        && data.price is number && data.price > 0
+        && data.price - data.servicePrice - data.productTotal < 0.005
+        && data.price - data.servicePrice - data.productTotal > -0.005
+        && data.payment in ["Efectivo","Yappy","Tarjeta","Transferencia"]
+        && data.note is string && data.note.size() <= 500
+        && data.requestedAt == request.time;
+    }
+
     match /chargeRequests/{requestId} {
       allow read: if isAdmin()
         || (isBarber() && resource.data.barberId == request.auth.uid);
@@ -61,8 +84,7 @@ service cloud.firestore {
         && request.resource.data.barberId == request.auth.uid
         && request.resource.data.createdBy == request.auth.uid
         && request.resource.data.status == "pending"
-        && request.resource.data.price is number
-        && request.resource.data.price > 0
+        && validChargeRequest(request.resource.data)
         && request.resource.data.keys().hasOnly([
           "barberId","barberName","chairId","chairName",
           "serviceId","serviceName","servicePrice",
@@ -79,49 +101,149 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
     }
 
+    // Each new client reservation creates an appointment and its slot atomically.
+    function matchesAppointment(slot, slotId) {
+      let a = getAfter(/databases/$(database)/documents/appointments/$(slot.appointmentId)).data;
+      return a.appointmentId == slot.appointmentId
+        && a.slotId == slotId
+        && a.ownerUid == slot.ownerUid
+        && a.reservedBarberId == slot.barberId
+        && a.date == slot.date && a.time == slot.time && a.startIndex == slot.startIndex && a.startAt == slot.startAt
+        && a.duration == slot.duration && a.status == "pending";
+    }
+
+    // Client bookings are restricted to the same 20 half-hour starts used by the UI.
+    // Check adjacent start documents after the atomic write, including other writes in its batch.
+    // Max service duration 90 minutes means two previous and two following starts suffice.
+    function startTimes() {
+      return ["09:00","09:30","10:00","10:30","11:00","11:30","12:00","12:30","13:00","13:30","14:00","14:30","15:00","15:30","16:00","16:30","17:00","17:30","18:00","18:30"];
+    }
+    function startKeys() {
+      return ["0900","0930","1000","1030","1100","1130","1200","1230","1300","1330","1400","1430","1500","1530","1600","1630","1700","1730","1800","1830"];
+    }
+    function neighborFree(s, index, offset) {
+      let key = s.barberId + "_" + s.date + "_" + startKeys()[index];
+      let path = /databases/$(database)/documents/bookedSlots/$(key);
+      return !existsAfter(path) || neighborEndsBefore(getAfter(path).data, offset);
+    }
+    function neighborEndsBefore(other, offset) {
+      let length = other.get("duration", 90);
+      return other.status == "cancelled"
+        || (offset < 0 && length in [30,45,60,90] && length <= -offset * 30);
+    }
+    function clearOffset(s, offset) {
+      let index = s.startIndex + offset;
+      return index < 0 || index >= 20
+        || (offset > 0 && s.duration <= offset * 30)
+        || neighborFree(s, index, offset);
+    }
+    function validGrid(s, slotId) {
+      return s.startIndex is int && s.startIndex >= 0 && s.startIndex < 20
+        && s.time == startTimes()[s.startIndex]
+        && slotId == s.barberId + "_" + s.date + "_" + startKeys()[s.startIndex]
+        && s.duration in [30,45,60,90]
+        && (s.startIndex * 30 + s.duration <= 600)
+        && clearOffset(s, -2) && clearOffset(s, -1)
+        && clearOffset(s, 1) && clearOffset(s, 2);
+    }
+    function twoDigits(n) {
+      return (n < 10 ? "0" : "") + string(n);
+    }
+    function validBookingDate(s) {
+      let local = s.startAt - duration.value(5, "h");
+      return s.startAt is timestamp
+        && s.startAt >= request.time + duration.value(30, "m")
+        && s.startAt <= request.time + duration.value(366, "d")
+        && local.seconds() == 0 && local.nanos() == 0
+        && local.hours() * 60 + local.minutes() == 540 + s.startIndex * 30
+        && s.date == string(local.year()) + "-" + twoDigits(local.month()) + "-" + twoDigits(local.day());
+    }
+    function newClientSlot(slotId) {
+      let s = request.resource.data;
+      return signedIn()
+        && s.keys().hasOnly(["slotId","appointmentId","ownerUid","barberId","date","time","startIndex","startAt","duration","status","createdAt","updatedAt"])
+        && s.slotId == slotId
+        && s.appointmentId is string
+        && s.ownerUid == request.auth.uid
+        && s.status == "pending"
+        && s.barberId is string
+        && s.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && validGrid(s, slotId)
+        && validBookingDate(s)
+        && s.createdAt == request.time && s.updatedAt == request.time
+        && matchesAppointment(s, slotId);
+    }
+
+    function validService(a) {
+      let svc = get(/databases/$(database)/documents/services/$(a.serviceId)).data;
+      let barber = get(/databases/$(database)/documents/publicBarbers/$(a.reservedBarberId)).data;
+      return svc.active == true && barber.active == true
+        && a.duration == svc.duration && a.servicePrice == svc.price
+        && a.serviceName == svc.name;
+    }
+
+    function matchesSlot(a, appointmentId) {
+      let s = getAfter(/databases/$(database)/documents/bookedSlots/$(a.slotId)).data;
+      return s.appointmentId == appointmentId && s.slotId == a.slotId
+        && s.ownerUid == a.ownerUid && s.barberId == a.reservedBarberId
+        && s.date == a.date && s.time == a.time && s.startIndex == a.startIndex && s.startAt == a.startAt && s.duration == a.duration
+        && s.status == "pending";
+    }
+
+    function validStatusChange() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status","updatedAt"])
+        && request.resource.data.updatedAt == request.time
+        && ((resource.data.status == "pending" && request.resource.data.status in ["confirmed","cancelled"])
+          || (resource.data.status == "confirmed" && request.resource.data.status in ["completed","cancelled"]));
+    }
+
+    // When a new-format appointment changes status, both records must agree.
+    function linkedAppointmentStatus() {
+      return !resource.data.keys().hasAny(["appointmentId"]) ||
+        getAfter(/databases/$(database)/documents/appointments/$(resource.data.appointmentId)).data.status == request.resource.data.status;
+    }
+    function linkedSlotStatus() {
+      return !resource.data.keys().hasAny(["appointmentId"]) ||
+        getAfter(/databases/$(database)/documents/bookedSlots/$(resource.data.slotId)).data.status == request.resource.data.status;
+    }
+
     match /bookedSlots/{slotId} {
       allow read: if true;
-
-      allow create: if signedIn()
-        && request.resource.data.slotId == slotId
-        && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.status == "pending";
-
+      allow create: if isAdmin() || newClientSlot(slotId);
       allow update: if isAdmin()
-        || (
-          isBarber()
-          && resource.data.barberId == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status","updatedAt"])
-          && request.resource.data.status in ["confirmed","completed","cancelled"]
-        )
-        || (
-          signedIn()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.status == "cancelled"
-          && request.resource.data.ownerUid == request.auth.uid
-          && request.resource.data.status == "pending"
-        );
-
+        || (isBarber() && resource.data.barberId == request.auth.uid && validStatusChange() && linkedAppointmentStatus())
+        || (resource.data.status == "cancelled" && newClientSlot(slotId));
       allow delete: if isAdmin();
     }
 
     match /appointments/{appointmentId} {
-      allow create: if signedIn()
+      allow create: if isAdmin() || (
+        signedIn()
+        && request.resource.data.keys().hasOnly([
+          "slotId","appointmentId","ownerUid","barberId","date","time","startIndex","startAt","duration","status","createdAt","updatedAt",
+          "clientName","clientPhone","serviceId","serviceName","servicePrice","barberName","reservedBarberId","needsAssignment","note"
+        ])
+        && request.resource.data.appointmentId == appointmentId
         && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.slotId == appointmentId
-        && request.resource.data.status == "pending";
+        && request.resource.data.status == "pending"
+        && request.resource.data.clientName is string && request.resource.data.clientName.size() > 0 && request.resource.data.clientName.size() <= 120
+        && request.resource.data.clientPhone is string && request.resource.data.clientPhone.size() > 0 && request.resource.data.clientPhone.size() <= 40
+        && request.resource.data.serviceId is string
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
+        && request.resource.data.note is string && request.resource.data.note.size() <= 500
+        && request.resource.data.reservedBarberId is string
+        && ((request.resource.data.barberId == request.resource.data.reservedBarberId && request.resource.data.needsAssignment == false)
+          || (request.resource.data.barberId == "unassigned" && request.resource.data.needsAssignment == true))
+        && validService(request.resource.data)
+        && matchesSlot(request.resource.data, appointmentId)
+      );
 
       allow read: if isAdmin()
         || (isBarber() && resource.data.barberId == request.auth.uid)
         || (signedIn() && resource.data.ownerUid == request.auth.uid);
 
       allow update: if isAdmin()
-        || (
-          isBarber()
-          && resource.data.barberId == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status","updatedAt"])
-          && request.resource.data.status in ["confirmed","completed","cancelled"]
-        );
+        || (isBarber() && resource.data.barberId == request.auth.uid && validStatusChange() && linkedSlotStatus());
 
       allow delete: if isAdmin();
     }

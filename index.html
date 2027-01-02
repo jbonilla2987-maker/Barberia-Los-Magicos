@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Cormorant+Garamond:wght@600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="./styles.css?v=20260907-v42-dashboard-puesto-modal-publicacion">
+  <link rel="stylesheet" href="./premium-2027.css?v=2">
 </head>
 <body>
   <div id="toast" class="toast" aria-live="polite"></div>
@@ -119,15 +120,15 @@
 
     <main class="main">
       <header class="topbar dashboard-topbar">
-        <div class="topbar-left"><button class="menu-btn" id="adminMenuBtn" type="button">☰</button><div><p class="eyebrow">BARBERÍA LOS MÁGICOS</p><h1 id="adminPageTitle">Dashboard</h1></div></div>
+        <div class="topbar-left"><button class="menu-btn" id="adminMenuBtn" type="button" aria-label="Abrir menú de administración">☰</button><div><p class="eyebrow">BARBERÍA LOS MÁGICOS</p><h1 id="adminPageTitle">Dashboard</h1></div></div>
         <div class="dashboard-top-message" id="dashboardTopMessage">
           <div class="dashboard-top-copy">
-            <span>CONTROL EN TIEMPO REAL</span>
-            <strong>Haz crecer la magia <em>de cada corte.</em></strong>
-            <small>Ventas, comisiones, citas y rendimiento del equipo en un solo panel.</small>
+            <span>LOS MÁGICOS · OPERACIÓN</span>
+            <strong>Control de tu <em>barbería.</em></strong>
+            <small>Ventas, agenda y equipo.</small>
           </div>
         </div>
-        <div class="top-actions"><div id="todayLabel" class="date-pill"></div></div>
+        <div class="top-actions admin-top-actions"><span class="admin-sync-state" id="adminSyncState" data-state="loading" role="status">Sincronizando</span><div id="todayLabel" class="date-pill"></div></div>
       </header>
 
       <section class="view active" id="view-dashboard">
@@ -163,6 +164,14 @@
           <article class="stat-card clickable-stat" id="todayAppointmentsCard" role="button" tabindex="0"><div class="stat-top"><span id="statAppointmentsLabel">Citas de hoy</span><i>◷</i></div><strong id="statAppointments">0</strong><small id="statAppointmentsMeta">0 pendientes · Ver detalle</small></article>
         </div>
 
+        <section class="admin-attention" aria-label="Pendientes de operación">
+          <div class="admin-attention-heading"><h2>Requiere tu atención</h2><span>Pendientes actuales</span></div>
+          <div class="attention-grid">
+            <button class="attention-card" id="attentionCash" type="button"><span class="attention-icon">◇</span><span class="attention-copy"><span>Cobros por aprobar</span><strong id="attentionCashCount">0</strong><small>Ver caja</small></span><span class="attention-arrow" aria-hidden="true">›</span></button>
+            <button class="attention-card" id="attentionAssignments" type="button"><span class="attention-icon">✂︎</span><span class="attention-copy"><span>Citas sin barbero</span><strong id="attentionAssignmentsCount">0</strong><small>Asignar equipo</small></span><span class="attention-arrow" aria-hidden="true">›</span></button>
+            <button class="attention-card" id="attentionNext" type="button"><span class="attention-icon">◷</span><span class="attention-copy"><span>Próxima cita</span><strong id="attentionNextTime">—</strong><small id="attentionNextName">Sin próximas citas hoy</small></span><span class="attention-arrow" aria-hidden="true">›</span></button>
+          </div>
+        </section>
         <section class="dashboard-live-chairs-section">
           <div class="dashboard-live-chairs-head">
             <div><p class="eyebrow">ESTADO EN TIEMPO REAL</p><h3>Disponibilidad de los puestos</h3></div>
@@ -231,17 +240,23 @@
 
       <section class="view" id="view-appointments">
         <div class="section-head module-intro"><div><p class="eyebrow">AGENDA Y RESERVAS</p><p class="module-intro-copy">Gestiona las reservas activas, asignaciones y citas completadas.</p></div><button class="primary-btn" id="appointmentsTodayBtn" type="button">Ver citas de hoy</button></div>
-        <div class="filter-row"><select id="appointmentFilter"><option value="all">Todas activas</option><option value="pending">Pendientes</option><option value="confirmed">Confirmadas</option></select></div>
+        <div class="agenda-toolbar">
+          <label>Buscar<input id="appointmentSearch" type="search" placeholder="Cliente, teléfono o servicio" autocomplete="off"></label>
+          <label>Fecha<input id="appointmentDateFilter" type="date"></label>
+          <label>Estado<select id="appointmentFilter"><option value="all">Todas activas</option><option value="pending">Pendientes</option><option value="confirmed">Confirmadas</option><option value="unassigned">Sin barbero</option></select></label>
+          <button class="ghost-btn" id="appointmentClearFilters" type="button">Limpiar</button>
+          <span id="appointmentResultCount" role="status">0 citas</span>
+        </div>
         <div id="appointmentCards" class="appointment-grid"></div>
 
         <div class="report-section-title completed-appts-title">
-          <div><p class="eyebrow">HISTORIAL</p><h3>Citas completadas</h3></div>
-          <p>Las citas finalizadas se guardan aquí automáticamente.</p>
+          <div><p class="eyebrow">HISTORIAL</p><h3>Historial de citas</h3></div>
+          <p>Citas completadas y canceladas; la búsqueda y fecha también se aplican al historial.</p>
         </div>
         <article class="panel completed-appts-panel">
           <div class="table-wrap">
             <table class="premium-report-table completed-appts-table">
-              <thead><tr><th>Fecha</th><th>Hora</th><th>Cliente</th><th>Servicio</th><th>Barbero</th><th>Importe</th></tr></thead>
+              <thead><tr><th>Fecha</th><th>Hora</th><th>Cliente</th><th>Servicio</th><th>Barbero</th><th>Importe</th><th>Estado</th></tr></thead>
               <tbody id="completedAppointmentsRows"></tbody>
             </table>
           </div>
@@ -507,7 +522,7 @@
 
             <label class="charge-field">
               <span class="charge-label">Nota / detalle</span>
-              <input id="barberChargeNote" placeholder="Opcional: detalle del corte o trabajo">
+              <input id="barberChargeNote" maxlength="500" placeholder="Opcional: detalle del corte o trabajo">
               <small>Información adicional para el administrador.</small>
             </label>
 
@@ -611,7 +626,7 @@
       <div class="booking-layout">
         <form id="clientBookingForm" class="booking-card">
           <div class="step-title"><span>01</span><div><strong>Tus datos</strong><small>Para identificar tu reserva</small></div></div>
-          <div class="form-grid"><label>Nombre completo<input id="clientName" required placeholder="Tu nombre"></label><label>Teléfono<input id="clientPhone" required inputmode="tel" placeholder="6000-0000"></label></div>
+          <div class="form-grid"><label>Nombre completo<input id="clientName" required maxlength="120" autocomplete="name" placeholder="Tu nombre"></label><label>Teléfono<input id="clientPhone" required maxlength="40" type="tel" autocomplete="tel" inputmode="tel" placeholder="6000-0000"></label></div>
 
           <div class="step-title"><span>02</span><div><strong>Elige tu servicio</strong><small>Precio de referencia</small></div></div>
           <div id="clientServiceOptions" class="choice-grid"></div>
@@ -642,7 +657,8 @@
             <div id="selectedDateSummary" class="selected-date-summary">Selecciona una fecha para ver horarios disponibles.</div>
           </div>
 
-          <label>Nota opcional<textarea id="clientNote" rows="3" placeholder="Ej. corte bajo, barba perfilada..."></textarea></label>
+          <label>Nota opcional<textarea id="clientNote" maxlength="500" rows="3" placeholder="Ej. corte bajo, barba perfilada..."></textarea></label>
+          <div id="bookingSummary" class="booking-summary" role="status" aria-live="polite">Selecciona un servicio para calcular tu reserva.</div>
           <button class="primary-btn booking-submit" type="submit">Confirmar mi cita</button>
         </form>
 
@@ -1077,6 +1093,6 @@
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
-  <script type="module" src="./app.js?v=20260907-v42-dashboard-puesto-modal-publicacion"></script>
+  <script type="module" src="./app.js?v=20270101-v44-premium"></script>
 </body>
 </html>
